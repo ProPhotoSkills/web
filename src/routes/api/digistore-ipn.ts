@@ -1,5 +1,12 @@
-// Digistore24 IPN-Webhook (v3 — jetzt mit Zugriffsentzug)
+// Digistore24 IPN-Webhook (v4 — zusätzlich Buch-Rechte für PPS Books)
 // Ablage: src/routes/api/digistore-ipn.ts
+//
+// v4 (web_v7, 14.11.2026): Nur ERGÄNZT – user_access (Zugang content) läuft unverändert.
+//   Neu: Kauf → Zeilen in book_access je Buch laut Tabelle book_products
+//        (612113 Next Level → nextlevel · 652061 On Location → onlocation ·
+//         629796 MemberAbo → nextlevel + onlocation). Beginner ist frei (regelt books-gate).
+//   Neu: Rückgabe/Erstattung/Rückbuchung → revoked_at in book_access für diese Bestellung.
+//   Tabellen: supabase/migrations/20261114140000_books_freischaltung.sql
 //
 // Ereignisse, die aktiv behandelt werden:
 //   on_payment        → Account anlegen/finden, has_access = true
@@ -22,11 +29,51 @@
 //   SUPABASE_SERVICE_ROLE_KEY
 
 import { createFileRoute } from "@tanstack/react-router";
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 const ACTIVATION_REDIRECT_URL = "https://web.prophotoskills.workers.dev/activate";
 
 const GRANT_EVENTS = new Set(["on_payment"]);
+
+/** Alle Produkt-IDs einer Meldung (product_id und – falls Digistore sie schickt – product_id_1, _2 …). */
+function produktIds(params: Record<string, string>): string[] {
+  const ids = Object.entries(params)
+    .filter(([k, v]) => /^product_id(_\d+)?$/.test(k) && v)
+    .map(([, v]) => String(v).trim());
+  return [...new Set(ids)];
+}
+
+/** Buch-Rechte für eine Bestellung eintragen (wiederholbar: doppelte Zeilen werden übersprungen). */
+async function buchRechteEintragen(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabaseAdmin: SupabaseClient<any, any, any>,
+  userId: string,
+  orderId: string,
+  params: Record<string, string>,
+): Promise<string | null> {
+  const ids = produktIds(params);
+  if (ids.length === 0) return null;
+  const { data: produkte, error } = await supabaseAdmin
+    .from("book_products")
+    .select("product_id, buecher")
+    .in("product_id", ids);
+  if (error) return error.message;
+  const zeilen = (produkte ?? []).flatMap((p: { product_id: string; buecher: string[] }) =>
+    p.buecher.map((buch) => ({
+      user_id: userId,
+      buch,
+      order_id: orderId,
+      product_id: p.product_id,
+      granted_via: "digistore_ipn",
+      revoked_at: null,
+    })),
+  );
+  if (zeilen.length === 0) return null; // Produkt ohne Bücher (z. B. andere Kurse) – nichts zu tun
+  const { error: insertError } = await supabaseAdmin
+    .from("book_access")
+    .upsert(zeilen, { onConflict: "user_id,buch,order_id", ignoreDuplicates: true });
+  return insertError ? insertError.message : null;
+}
 const REVOKE_EVENTS = new Set(["last_paid_day", "on_refund", "on_chargeback"]);
 
 /**
@@ -124,6 +171,16 @@ export const Route = createFileRoute("/api/digistore-ipn")({
             console.error("[digistore-ipn] Zugriffsentzug fehlgeschlagen", revokeError.message);
             return new Response(`DB error: ${revokeError.message}`, { status: 500 });
           }
+          // PPS Books: Buch-Rechte dieser Bestellung ebenfalls entziehen
+          const { error: bookRevokeError } = await supabaseAdmin
+            .from("book_access")
+            .update({ revoked_at: new Date().toISOString() })
+            .eq("order_id", orderId)
+            .is("revoked_at", null);
+          if (bookRevokeError) {
+            console.error("[digistore-ipn] Buch-Entzug fehlgeschlagen", bookRevokeError.message);
+            return new Response(`DB error: ${bookRevokeError.message}`, { status: 500 });
+          }
           return new Response("OK");
         }
 
@@ -141,10 +198,16 @@ export const Route = createFileRoute("/api/digistore-ipn")({
 
         const { data: existingOrder } = await supabaseAdmin
           .from("user_access")
-          .select("id")
+          .select("id, user_id")
           .eq("digistore_order_id", orderId)
           .maybeSingle();
         if (existingOrder) {
+          // Meldung kam doppelt – Buch-Rechte trotzdem sicherstellen (falls beim ersten Mal fehlgeschlagen)
+          const fehler = await buchRechteEintragen(supabaseAdmin, existingOrder.user_id, orderId, params);
+          if (fehler) {
+            console.error("[digistore-ipn] Buch-Rechte fehlgeschlagen", fehler);
+            return new Response(`DB error: ${fehler}`, { status: 500 });
+          }
           return new Response("OK");
         }
 
@@ -191,6 +254,13 @@ export const Route = createFileRoute("/api/digistore-ipn")({
         if (upsertError) {
           console.error("[digistore-ipn] user_access upsert fehlgeschlagen", upsertError.message);
           return new Response(`DB error: ${upsertError.message}`, { status: 500 });
+        }
+
+        // PPS Books: Buch-Rechte je gekauftem Produkt
+        const buchFehler = await buchRechteEintragen(supabaseAdmin, userId, orderId, params);
+        if (buchFehler) {
+          console.error("[digistore-ipn] Buch-Rechte fehlgeschlagen", buchFehler);
+          return new Response(`DB error: ${buchFehler}`, { status: 500 });
         }
 
         return new Response("OK");
