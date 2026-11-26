@@ -1,5 +1,10 @@
-// Digistore24 IPN-Webhook (v4 — zusätzlich Buch-Rechte für PPS Books)
+// Digistore24 IPN-Webhook (v5 — Konto direkt per Mail finden)
 // Ablage: src/routes/api/digistore-ipn.ts
+//
+// v5 (web_v9, 26.11.2026): Bestehendes Konto wird direkt per E-Mail gefunden
+//   (SQL-Funktion pps_konto_id_per_mail, supabase/migrations/20261126190000_konto_per_mail.sql)
+//   statt in der Liste der ersten 1.000 Konten (listUsers perPage 1000 – ab Konto 1.001 wäre ein
+//   bestehender Käufer nicht gefunden worden). Sonst unverändert.
 //
 // v4 (web_v7, 14.11.2026): Nur ERGÄNZT – user_access (Zugang content) läuft unverändert.
 //   Neu: Kauf → Zeilen in book_access je Buch laut Tabelle book_products
@@ -211,31 +216,37 @@ export const Route = createFileRoute("/api/digistore-ipn")({
           return new Response("OK");
         }
 
-        const { data: userList, error: listError } = await supabaseAdmin.auth.admin.listUsers({
-          perPage: 1000,
-        });
-        if (listError) {
-          console.error("[digistore-ipn] listUsers fehlgeschlagen", listError.message);
+        // v5: Konto direkt per Mail suchen (keine 1.000er-Grenze mehr)
+        const kontoSuchen = async (): Promise<{ id: string | null; fehler: string | null }> => {
+          const { data, error } = await supabaseAdmin.rpc("pps_konto_id_per_mail", { p_email: email });
+          return { id: (data as string | null) ?? null, fehler: error ? error.message : null };
+        };
+
+        const gefunden = await kontoSuchen();
+        if (gefunden.fehler) {
+          console.error("[digistore-ipn] Konto-Suche fehlgeschlagen", gefunden.fehler);
           return new Response("User lookup failed", { status: 500 });
         }
 
-        const existingUser = userList.users.find(
-          (u) => u.email?.toLowerCase() === email.toLowerCase(),
-        );
-
         let userId: string;
-        if (existingUser) {
-          userId = existingUser.id;
+        if (gefunden.id) {
+          userId = gefunden.id;
         } else {
           const { data: invited, error: inviteError } = await supabaseAdmin.auth.admin.inviteUserByEmail(
             email,
             { redirectTo: ACTIVATION_REDIRECT_URL },
           );
           if (inviteError || !invited?.user) {
-            console.error("[digistore-ipn] Einladung fehlgeschlagen", inviteError?.message);
-            return new Response(`Invite failed: ${inviteError?.message ?? "unknown"}`, { status: 500 });
+            // Falls das Konto genau in diesem Moment entstanden ist: noch einmal suchen
+            const nochmal = await kontoSuchen();
+            if (!nochmal.id) {
+              console.error("[digistore-ipn] Einladung fehlgeschlagen", inviteError?.message);
+              return new Response(`Invite failed: ${inviteError?.message ?? "unknown"}`, { status: 500 });
+            }
+            userId = nochmal.id;
+          } else {
+            userId = invited.user.id;
           }
-          userId = invited.user.id;
         }
 
         const { error: upsertError } = await supabaseAdmin.from("user_access").upsert(
