@@ -1,5 +1,11 @@
-// Digistore24 IPN-Webhook (v5 — Konto direkt per Mail finden)
+// Digistore24 IPN-Webhook (v6 — schreibt zusätzlich in die neue Kauf-Liste pps_kaeufe)
 // Ablage: src/routes/api/digistore-ipn.ts
+//
+// v6 (web_v10, 26.11.2026, Umbau Konto & Zugang Schritt 4): Jeder Kauf/jede Rückgabe wird ZUSÄTZLICH in
+//   public.pps_kaeufe geschrieben (eine Zeile je Bestellung + Produkt). Die alten Tabellen user_access und
+//   book_access laufen unverändert weiter. Fehler beim Schreiben in pps_kaeufe werden nur protokolliert
+//   und brechen die bisherige Freischaltung NIE ab. Unbekannte Produkte landen automatisch im Katalog
+//   pps_produkte (ohne Rechte). Tabellen: supabase/migrations/20261126200000_pps_kauf_tabellen.sql
 //
 // v5 (web_v9, 26.11.2026): Bestehendes Konto wird direkt per E-Mail gefunden
 //   (SQL-Funktion pps_konto_id_per_mail, supabase/migrations/20261126190000_konto_per_mail.sql)
@@ -46,6 +52,40 @@ function produktIds(params: Record<string, string>): string[] {
     .filter(([k, v]) => /^product_id(_\d+)?$/.test(k) && v)
     .map(([, v]) => String(v).trim());
   return [...new Set(ids)];
+}
+
+/** v6: Kauf in die neue Kauf-Liste pps_kaeufe schreiben (wiederholbar). Gibt Fehlertext oder null zurück. */
+async function kaufListeEintragen(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabaseAdmin: SupabaseClient<any, any, any>,
+  userId: string,
+  orderId: string,
+  email: string | null,
+  params: Record<string, string>,
+): Promise<string | null> {
+  const ids = produktIds(params);
+  if (ids.length === 0) ids.push("unbekannt");
+  // Unbekannte Produkte im Katalog sichtbar machen (ohne Rechte; bestehende Einträge bleiben unberührt)
+  const { error: katalogFehler } = await supabaseAdmin.from("pps_produkte").upsert(
+    ids.map((id) => ({ produkt_id: id, name: params["product_name"] ? String(params["product_name"]).slice(0, 120) : `Produkt ${id}`, art: "offen", rechte: [] })),
+    { onConflict: "produkt_id", ignoreDuplicates: true },
+  );
+  if (katalogFehler) return katalogFehler.message;
+  const jetzt = new Date().toISOString();
+  const { error } = await supabaseAdmin.from("pps_kaeufe").upsert(
+    ids.map((id) => ({
+      order_id: orderId,
+      produkt_id: id,
+      kauf_email: email,
+      kunde_id: userId,
+      status: "aktiv",
+      zurueck_at: null,
+      quelle: "digistore_ipn",
+      geaendert_at: jetzt,
+    })),
+    { onConflict: "order_id,produkt_id" },
+  );
+  return error ? error.message : null;
 }
 
 /** Buch-Rechte für eine Bestellung eintragen (wiederholbar: doppelte Zeilen werden übersprungen). */
@@ -186,6 +226,13 @@ export const Route = createFileRoute("/api/digistore-ipn")({
             console.error("[digistore-ipn] Buch-Entzug fehlgeschlagen", bookRevokeError.message);
             return new Response(`DB error: ${bookRevokeError.message}`, { status: 500 });
           }
+          // v6: neue Kauf-Liste – nur protokollieren, wenn es schiefgeht
+          const { error: kaufRevokeError } = await supabaseAdmin
+            .from("pps_kaeufe")
+            .update({ status: "zurueckgezogen", zurueck_at: new Date().toISOString(), geaendert_at: new Date().toISOString() })
+            .eq("order_id", orderId)
+            .eq("status", "aktiv");
+          if (kaufRevokeError) console.error("[digistore-ipn] pps_kaeufe Entzug fehlgeschlagen", kaufRevokeError.message);
           return new Response("OK");
         }
 
@@ -213,6 +260,9 @@ export const Route = createFileRoute("/api/digistore-ipn")({
             console.error("[digistore-ipn] Buch-Rechte fehlgeschlagen", fehler);
             return new Response(`DB error: ${fehler}`, { status: 500 });
           }
+          // v6: Verlängerung/Wiederholung auch in der neuen Kauf-Liste sicherstellen
+          const kaufFehlerAlt = await kaufListeEintragen(supabaseAdmin, existingOrder.user_id, orderId, email, params);
+          if (kaufFehlerAlt) console.error("[digistore-ipn] pps_kaeufe fehlgeschlagen", kaufFehlerAlt);
           return new Response("OK");
         }
 
@@ -273,6 +323,10 @@ export const Route = createFileRoute("/api/digistore-ipn")({
           console.error("[digistore-ipn] Buch-Rechte fehlgeschlagen", buchFehler);
           return new Response(`DB error: ${buchFehler}`, { status: 500 });
         }
+
+        // v6: neue Kauf-Liste (Fehler nur protokollieren, Freischaltung oben ist schon erledigt)
+        const kaufFehler = await kaufListeEintragen(supabaseAdmin, userId, orderId, email, params);
+        if (kaufFehler) console.error("[digistore-ipn] pps_kaeufe fehlgeschlagen", kaufFehler);
 
         return new Response("OK");
       },
