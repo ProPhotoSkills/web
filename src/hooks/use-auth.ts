@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import type { User, Session } from "@supabase/supabase-js";
+import { besuchMelden } from "@/lib/besuch";
 
 export function useAuth() {
   const [session, setSession] = useState<Session | null>(null);
@@ -30,6 +31,12 @@ export function useAuth() {
       subscription.unsubscribe();
     };
   }, []);
+
+  // web_v11: Herkunft erfassen (1× am Tag je Konto, Umbau Konto & Zugang Schritt 5)
+  const kontoId = user?.id ?? null;
+  useEffect(() => {
+    void besuchMelden(supabase, kontoId);
+  }, [kontoId]);
 
   return { session, user, loading };
 }
